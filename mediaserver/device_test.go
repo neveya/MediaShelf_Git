@@ -34,6 +34,9 @@ func loginBrowser(t *testing.T, s *Server) *browserFixture {
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	if w = b.call(s, "POST", "/api/device-request", `{"name":"Test device"}`); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
 	return b
 }
 func browserStatus(t *testing.T, s *Server, b *browserFixture) RegisteredDevice {
@@ -147,17 +150,17 @@ func TestDeviceApprovalIsolationPersistenceAndDAV(t *testing.T) {
 	if _, err := gate.Write([]byte("private")); err == nil {
 		t.Fatal("revoked active stream continued")
 	}
-	if w := a.call(restart, "GET", "/api/file?root=test&path=private.txt", ""); w.Code != 403 {
+	if w := a.call(restart, "GET", "/api/file?root=test&path=private.txt", ""); w.Code != 401 {
 		t.Fatal("revoked browser allowed")
 	}
-	if w := a.call(restart, "POST", "/api/device-request", `{"name":"retry"}`); w.Code != 403 {
+	if w := a.call(restart, "POST", "/api/device-request", `{"name":"retry"}`); w.Code != 401 {
 		t.Fatal("blocked device reset itself")
 	}
 	delete(a.cookies, "media_device")
 	if w := a.call(restart, "POST", "/api/login", `{"password":"test-password"}`); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	if nd := browserStatus(t, restart, a); nd.ID == d.ID || nd.Status != "pending" {
+	if nd := browserStatus(t, restart, a); nd.ID == d.ID || nd.Status != "draft" {
 		t.Fatal("cookie clear reused approval")
 	}
 	assignDevice(t, s, d.ID, "blocked", map[string]string{})

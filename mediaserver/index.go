@@ -121,7 +121,7 @@ func (m *IndexManager) syncRoots() {
 	}
 	dir, _ := filepath.Abs(filepath.Join(filepath.Dir(m.server.configPath), "search-index"))
 	for _, r := range roots {
-		if r.IndexDisabled || m.roots[r.ID] != nil {
+		if r.FileOnly || r.IndexDisabled || m.roots[r.ID] != nil {
 			continue
 		}
 		ctx, cancel := context.WithCancel(m.ctx)
@@ -268,7 +268,7 @@ func (x *rootIndex) collect(ctx context.Context, p string) (map[string]indexEntr
 		if st.IsDir() {
 			k = "folder"
 		}
-		item := MediaItem{st.Name(), k, filepath.ToSlash(rel), x.root.ID, st.Size(), st.ModTime()}
+		item := MediaItem{fileCreated(st), st.Name(), k, filepath.ToSlash(rel), x.root.ID, st.Size(), st.ModTime()}
 		out[pathKey(rel)] = indexEntry{item, strings.ToLower(item.Name)}
 		return nil
 	})

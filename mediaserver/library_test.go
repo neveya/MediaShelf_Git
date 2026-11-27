@@ -40,6 +40,24 @@ func TestFavoriteImportExportAndAmbiguity(t *testing.T) {
 	if w = request(s, true, "POST", "/api/favorites/bulk", string(payload)); w.Code != 200 || len(s.cfg.Favorites) != 2 {
 		t.Fatal(w.Body.String())
 	}
+	var second FavoriteGroup
+	if w = request(s, true, "POST", "/api/favorite-groups", `{"name":"두번째 그룹","color":"#2462a5"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &second) != nil {
+		t.Fatal("create second group", w.Code, w.Body.String())
+	}
+	first := s.cfg.FavoriteGroups[0].ID
+	payload, _ = json.Marshal(map[string]any{"groups": []string{first, second.ID}, "items": []Favorite{{Root: "test", Path: "match.cbz"}, {Root: "test", Path: "=formula.txt"}}})
+	if w = request(s, false, "POST", "/api/favorites/bulk", string(payload)); w.Code != 200 || len(s.cfg.Favorites) != 4 {
+		t.Fatal("multi-group batch should work for an approved favorites manager", w.Code, w.Body.String())
+	}
+	for _, f := range s.cfg.Favorites[2:] {
+		if f.Group != second.ID {
+			t.Fatal("batch group membership", f)
+		}
+	}
+	payload, _ = json.Marshal(map[string]any{"groups": []string{second.ID}, "items": []Favorite{{Root: "missing-root", Path: "match.cbz"}}})
+	if w = request(s, false, "POST", "/api/favorites/bulk", string(payload)); w.Code != 403 || len(s.cfg.Favorites) != 4 {
+		t.Fatal("unauthorized batch path must be rejected atomically", w.Code, w.Body.String())
+	}
 	if w = request(s, false, "POST", "/api/favorites/preview", `{"text":"private.txt"}`); w.Code != 403 {
 		t.Fatal("public batch access")
 	}
@@ -48,7 +66,7 @@ func TestFavoriteImportExportAndAmbiguity(t *testing.T) {
 		t.Fatal("CSV safety", w.Body.String())
 	}
 	parsed, e := parseFavoriteInput(w.Body.String())
-	if e != nil || len(parsed) != 2 || parsed[1].Path != "=formula.txt" {
+	if e != nil || len(parsed) != 4 || parsed[1].Path != "=formula.txt" || parsed[3].Path != "=formula.txt" {
 		t.Fatal("round trip", parsed, e)
 	}
 	parsed, e = parseFavoriteInput("\ufeff\"root\",\"path\"\n\"내 서재\",\"a,b.txt\"\n")

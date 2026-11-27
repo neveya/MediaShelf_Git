@@ -142,10 +142,16 @@ func (s *Server) dav(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, davItem("/dav/", "MediaShelf", true, 0, time.Time{}))
 		if r.Header.Get("Depth") != "0" {
 			for _, rt := range roots {
-				if !s.accessAllowed(r, rt.Path, true) {
+				if !s.referenceAllowed(r, rt.ID, "", true) {
 					continue
 				}
-				entries = append(entries, davItem("/dav/"+rt.ID+"/", rt.Name, true, 0, time.Time{}))
+				if rt.FileOnly {
+					if st, e := os.Stat(rt.Path); e == nil && st.Mode().IsRegular() {
+						entries = append(entries, davItem("/dav/"+rt.ID+"/", rt.Name, false, st.Size(), st.ModTime()))
+					}
+				} else {
+					entries = append(entries, davItem("/dav/"+rt.ID+"/", rt.Name, true, 0, time.Time{}))
+				}
 			}
 		}
 	} else {

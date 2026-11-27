@@ -32,7 +32,7 @@ func (w *pauseWriter) Flush() {
 func (w *pauseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func mediaEndpoint(p string) bool {
 	switch p {
-	case "/api/favorite-groups", "/api/favorite-history", "/api/recent", "/api/favorites/export", "/api/file", "/api/list", "/api/search", "/api/favorites", "/api/comic", "/api/page", "/api/thumb":
+	case "/api/custom-thumbnail", "/api/favorite-folders", "/api/folder-download", "/api/favorite-groups", "/api/favorite-history", "/api/recent", "/api/favorites/export", "/api/file", "/api/list", "/api/search", "/api/favorites", "/api/comic", "/api/page", "/api/thumb":
 		return true
 	}
 	return false

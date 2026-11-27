@@ -26,11 +26,14 @@ type Favorite struct {
 	Group string `json:"group,omitempty"`
 	Root  string `json:"root"`
 	Path  string `json:"path"`
+	Name  string `json:"name,omitempty"`
+	Kind  string `json:"kind,omitempty"`
 }
 
 var thumbnailGate = make(chan struct{}, 2)
 
 type MediaItem struct {
+	Created  time.Time `json:"created"`
 	Name     string    `json:"name"`
 	Kind     string    `json:"kind"`
 	Path     string    `json:"path"`
@@ -101,6 +104,14 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, e := os.Stat(base)
+	if e == nil && st.Mode().IsRegular() {
+		items := []MediaItem{}
+		if s.accessAllowed(r, base, true) && strings.Contains(strings.ToLower(st.Name()), q) && matchesFileFilter(st.Name(), kind(base), r.URL.Query().Get("type"), r.URL.Query().Get("ext"), false) {
+			items = append(items, MediaItem{fileCreated(st), st.Name(), kind(base), "", r.URL.Query().Get("root"), st.Size(), st.ModTime()})
+		}
+		jsonOut(w, map[string]any{"items": items, "visited": 1, "matched": len(items), "skipped": 0, "done": true, "truncated": false})
+		return
+	}
 	if e != nil || !st.IsDir() {
 		fail(w, 400, "폴더를 선택하세요.")
 		return
@@ -169,7 +180,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			if resolved, err := s.resolve(childRequest(r, root, rp)); err == nil && s.accessAllowed(r, resolved, true) {
 				info, err := os.Stat(resolved)
 				if err == nil && (info.IsDir() || info.Mode().IsRegular()) {
-					items = append(items, MediaItem{d.Name(), k, rp, root, info.Size(), info.ModTime()})
+					items = append(items, MediaItem{fileCreated(info), d.Name(), k, rp, root, info.Size(), info.ModTime()})
 					matched++
 				}
 			}

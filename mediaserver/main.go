@@ -24,23 +24,37 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 //go:embed web.html
 var assets embed.FS
 
 type Root struct {
-	Access        string `json:"access,omitempty"`
-	IndexDisabled bool   `json:"indexDisabled,omitempty"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Path          string `json:"path"`
+	FileOnly      bool      `json:"fileOnly,omitempty"`
+	FileName      string    `json:"fileName,omitempty"`
+	Kind          string    `json:"kind,omitempty"`
+	Size          int64     `json:"size,omitempty"`
+	Modified      time.Time `json:"modified,omitempty"`
+	Created       time.Time `json:"created,omitempty"`
+	Access        string    `json:"access,omitempty"`
+	IndexDisabled bool      `json:"indexDisabled,omitempty"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Path          string    `json:"path"`
 }
 type Config struct {
-	FavoriteGroups  []FavoriteGroup `json:"favoriteGroups,omitempty"`
-	FavoriteHistory []FavoriteEvent `json:"favoriteHistory,omitempty"`
-	FavoriteSchema  int             `json:"favoriteSchema,omitempty"`
-	Appearance      Appearance      `json:"appearance"`
+	SharedNotes     []SharedNote         `json:"sharedNotes,omitempty"`
+	NoteTrash       []DeletedSharedNote  `json:"noteTrash,omitempty"`
+	NotesRevision   int64                `json:"notesRevision,omitempty"`
+	FavoriteDates   map[string]time.Time `json:"favoriteDates,omitempty"`
+	LANOnly         bool                 `json:"lanOnly"`
+	TermsConsent    TermsConsent         `json:"termsConsent"`
+	FavoriteFolders []FavoriteFolder     `json:"favoriteFolders,omitempty"`
+	FavoriteGroups  []FavoriteGroup      `json:"favoriteGroups,omitempty"`
+	FavoriteHistory []FavoriteEvent      `json:"favoriteHistory,omitempty"`
+	FavoriteSchema  int                  `json:"favoriteSchema,omitempty"`
+	Appearance      Appearance           `json:"appearance"`
 
 	Port              int                `json:"port,omitempty"`
 	AdminPort         int                `json:"adminPort,omitempty"`
@@ -71,15 +85,19 @@ type Attempt struct {
 	Since time.Time
 }
 type Server struct {
-	index      *IndexManager
-	mu         sync.Mutex
-	cfg        Config
-	configPath string
-	sessions   map[string]*Session
-	attempts   map[string]Attempt
-	port       int
-	adminPort  int
+	connectionsMu sync.Mutex
+	connections   map[net.Conn]bool
+	index         *IndexManager
+	mu            sync.Mutex
+	cfg           Config
+	configPath    string
+	sessions      map[string]*Session
+	attempts      map[string]Attempt
+	port          int
+	adminPort     int
 }
+
+var processInstanceID = token()
 
 func token() string {
 	b := make([]byte, 24)
@@ -108,6 +126,10 @@ func fail(w http.ResponseWriter, code int, msg string) { http.Error(w, msg, code
 func ipOf(r *http.Request) string                      { h, _, _ := net.SplitHostPort(r.RemoteAddr); return h }
 func (s *Server) handler(admin bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !admin && !s.networkAllowed(r) {
+			fail(w, 403, "내부 네트워크 전용 모드입니다.")
+			return
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -184,23 +206,55 @@ func (s *Server) handler(admin bool) http.Handler {
 				fail(w, 503, "파일 제공이 일시 중지되었습니다.")
 				return
 			}
-			if r.URL.Path != "/api/favorites" && r.URL.Path != "/api/recent" && r.URL.Path != "/api/favorite-groups" && r.URL.Path != "/api/favorite-history" {
+			if r.URL.Path != "/api/favorites" && r.URL.Path != "/api/recent" && r.URL.Path != "/api/favorite-folders" && r.URL.Path != "/api/favorite-groups" && r.URL.Path != "/api/favorite-history" {
 				w = s.guardDevice(&pauseWriter{w, s}, r)
 			}
 		}
 		switch r.URL.Path {
+		case "/api/notes":
+			s.sharedNotes(w, r)
+		case "/api/notes/trash":
+			s.sharedNotesTrash(w, r)
+		case "/api/notes/export":
+			s.exportSharedNotes(w, r)
+		case "/api/custom-thumbnail":
+			s.customThumbnail(w, r)
 		case "/api/device-status":
 			s.deviceStatus(w, r)
 		case "/api/device-request":
 			s.deviceRequest(w, r)
 		case "/api/device-dav":
 			s.deviceDAV(w, r)
+		case "/api/favorite-folders":
+			s.favoriteFolders(w, r, can(r, "favorites"))
 		case "/api/favorite-groups":
-			s.favoriteGroups(w, r, admin)
+			s.favoriteGroups(w, r, can(r, "favorites"))
 		case "/api/favorite-history":
+			if r.Method != "GET" && !can(r, "favorites") {
+				fail(w, 403, "즐겨찾기 관리 권한이 필요합니다.")
+				return
+			}
 			s.favoriteHistory(w, r)
 		case "/api/appearance":
 			s.appearance(w, r, admin)
+		case "/api/network-policy":
+			if !admin {
+				fail(w, 403, "관리자 전용")
+				return
+			}
+			s.networkPolicy(w, r)
+		case "/api/terms":
+			if !admin {
+				fail(w, 403, "관리자 전용")
+				return
+			}
+			s.termsInfo(w, r)
+		case "/api/startup-settings":
+			if !admin {
+				fail(w, 403, "관리자 전용")
+				return
+			}
+			s.startupSettings(w, r)
 		case "/api/runtime-settings":
 			if !admin {
 				fail(w, 403, "관리자 전용")
@@ -208,13 +262,13 @@ func (s *Server) handler(admin bool) http.Handler {
 			}
 			s.runtimeSettings(w, r)
 		case "/api/revoke-all":
-			if !admin {
+			if !can(r, "sessions") {
 				fail(w, 403, "관리자 전용")
 				return
 			}
 			s.revokeAll(w, r)
 		case "/api/registrations":
-			if !admin {
+			if !can(r, "approveDevices") {
 				fail(w, 403, "관리자 전용")
 				return
 			}
@@ -249,28 +303,34 @@ func (s *Server) handler(admin bool) http.Handler {
 			s.recent(w, r)
 		case "/api/favorites/export":
 			s.favoriteExport(w, r)
-		case "/api/favorites/preview", "/api/favorites/bulk":
+		case "/api/favorites/preview":
 			if !admin {
 				fail(w, 403, "관리자 전용")
 				return
 			}
-			if r.URL.Path == "/api/favorites/preview" {
-				s.favoritePreview(w, r)
-			} else {
-				s.favoriteBulk(w, r)
+			s.favoritePreview(w, r)
+		case "/api/favorites/bulk":
+			if !can(r, "favorites") {
+				fail(w, 403, "즐겨찾기 관리 권한이 필요합니다.")
+				return
 			}
+			s.favoriteBulk(w, r)
 		case "/api/favorites":
+			if r.Method != "GET" && !can(r, "favorites") {
+				fail(w, 403, "즐겨찾기 관리 권한이 필요합니다.")
+				return
+			}
 			s.favorites(w, r)
 		case "/api/search":
 			s.search(w, r)
 		case "/api/thumb":
 			s.thumb(w, r)
 		case "/api/network":
-			if !admin {
+			if !can(r, "sessions") {
 				fail(w, 403, "관리자 전용")
 				return
 			}
-			jsonOut(w, map[string]any{"port": s.port, "addresses": networkAddresses(s.port), "protocol": "HTTP / WebDAV (read-only)", "version": "1.11"})
+			jsonOut(w, map[string]any{"port": s.port, "addresses": networkAddresses(s.port), "protocol": "HTTP / WebDAV (read-only)", "version": "1.42.6"})
 		case "/api/logout":
 			if r.Method != "POST" {
 				fail(w, 405, "POST required")
@@ -291,8 +351,8 @@ func (s *Server) handler(admin bool) http.Handler {
 			if !admin {
 				visible := []Root{}
 				for _, root := range roots {
-					if s.accessAllowed(r, root.Path, true) {
-						root.Path = ""
+					if s.referenceAllowed(r, root.ID, "", true) {
+						// Authorized clients may see the shared root physical path.
 						visible = append(visible, root)
 					}
 				}
@@ -301,7 +361,18 @@ func (s *Server) handler(admin bool) http.Handler {
 					roots = []Root{}
 				}
 			}
-			jsonOut(w, map[string]any{"admin": admin, "roots": roots, "pageSize": pageSize})
+			for i := range roots {
+				if roots[i].FileOnly {
+					roots[i].FileName = filepath.Base(roots[i].Path)
+					roots[i].Kind = kind(roots[i].Path)
+					if st, err := os.Stat(roots[i].Path); err == nil && st.Mode().IsRegular() {
+						roots[i].Size = st.Size()
+						roots[i].Modified = st.ModTime()
+						roots[i].Created = fileCreated(st)
+					}
+				}
+			}
+			jsonOut(w, map[string]any{"admin": admin, "roots": roots, "pageSize": pageSize, "permissions": r.Context().Value(permissionsContextKey{}), "deviceId": deviceID(r), "instanceID": processInstanceID})
 		case "/api/heartbeat":
 			if r.Method != "POST" {
 				fail(w, 405, "POST required")
@@ -314,15 +385,23 @@ func (s *Server) handler(admin bool) http.Handler {
 			s.mu.Lock()
 			sess.Device = v.Device
 			s.mu.Unlock()
-			jsonOut(w, map[string]bool{"ok": true})
-		case "/api/roots":
+			jsonOut(w, map[string]any{"ok": true, "instanceID": processInstanceID})
+		case "/api/pick-folder":
 			if !admin {
+				fail(w, 403, "관리자 전용")
+				return
+			}
+			s.pickFolder(w, r)
+		case "/api/folder-download":
+			s.folderDownload(w, r)
+		case "/api/roots", "/api/file-shares":
+			if !admin && !(r.Method == "PATCH" && can(r, "renameRoots")) {
 				fail(w, 403, "관리자 전용")
 				return
 			}
 			s.roots(w, r)
 		case "/api/devices":
-			if !admin {
+			if !can(r, "sessions") {
 				fail(w, 403, "관리자 전용")
 				return
 			}
@@ -333,12 +412,14 @@ func (s *Server) handler(admin bool) http.Handler {
 					delete(s.sessions, k)
 					continue
 				}
-				list = append(list, *v)
+				if admin || !v.Admin {
+					list = append(list, *v)
+				}
 			}
 			s.mu.Unlock()
 			jsonOut(w, list)
 		case "/api/revoke":
-			if !admin || r.Method != "POST" {
+			if !can(r, "sessions") || r.Method != "POST" {
 				fail(w, 403, "관리자 전용")
 				return
 			}
@@ -347,6 +428,11 @@ func (s *Server) handler(admin bool) http.Handler {
 			}
 			json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&v)
 			s.mu.Lock()
+			if target := s.sessions[v.ID]; target != nil && target.Admin {
+				s.mu.Unlock()
+				fail(w, 403, "관리자 세션은 종료할 수 없습니다.")
+				return
+			}
 			delete(s.sessions, v.ID)
 			s.mu.Unlock()
 			jsonOut(w, map[string]bool{"ok": true})
@@ -423,6 +509,10 @@ func (s *Server) roots(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "잘못된 입력")
 		return
 	}
+	if !localAdmin(r) && (!can(r, "renameRoots") || r.Method != "PATCH" || !s.referenceAllowed(r, v.ID, "", true)) {
+		fail(w, 403, "접근 가능한 공유 폴더의 이름만 수정할 수 있습니다.")
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := append([]Root{}, s.cfg.Roots...)
@@ -431,6 +521,10 @@ func (s *Server) roots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "POST" {
+		v.FileOnly = r.URL.Path == "/api/file-shares"
+		if v.FileOnly {
+			v.IndexDisabled = true
+		}
 		p, e := filepath.Abs(v.Path)
 		if e != nil {
 			fail(w, 400, "폴더 경로 오류")
@@ -442,8 +536,8 @@ func (s *Server) roots(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		st, e := os.Stat(p)
-		if e != nil || !st.IsDir() {
-			fail(w, 400, "폴더를 지정하세요.")
+		if e != nil || (v.FileOnly && !st.Mode().IsRegular()) || (!v.FileOnly && !st.IsDir()) {
+			fail(w, 400, "등록 유형에 맞는 파일 또는 폴더를 지정하세요.")
 			return
 		}
 		for _, root := range s.cfg.Roots {
@@ -458,12 +552,30 @@ func (s *Server) roots(w http.ResponseWriter, r *http.Request) {
 			v.Name = filepath.Base(p)
 		}
 		s.cfg.Roots = append(s.cfg.Roots, v)
+	} else if r.Method == "PATCH" {
+		name := strings.TrimSpace(v.Name)
+		if name == "" || len([]rune(name)) > 80 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			fail(w, 400, "표시 이름은 제어문자 없이 1~80자로 입력하세요.")
+			return
+		}
+		found := false
+		for i := range s.cfg.Roots {
+			if s.cfg.Roots[i].ID == v.ID {
+				s.cfg.Roots[i].Name = name
+				found = true
+				break
+			}
+		}
+		if !found {
+			fail(w, 404, "공유 폴더 없음")
+			return
+		}
 	} else if r.Method == "PUT" {
 		found := false
 		for i := range s.cfg.Roots {
 			if s.cfg.Roots[i].ID == v.ID {
 				s.cfg.Roots[i].Access = v.Access
-				s.cfg.Roots[i].IndexDisabled = v.IndexDisabled
+				s.cfg.Roots[i].IndexDisabled = v.IndexDisabled || s.cfg.Roots[i].FileOnly
 				found = true
 				break
 			}
@@ -500,9 +612,11 @@ func (s *Server) resolve(r *http.Request) (string, error) {
 	}
 	s.mu.Lock()
 	base := ""
+	fileOnly := false
 	for _, v := range s.cfg.Roots {
 		if v.ID == id {
 			base = v.Path
+			fileOnly = v.FileOnly
 			break
 		}
 	}
@@ -510,9 +624,18 @@ func (s *Server) resolve(r *http.Request) (string, error) {
 	if base == "" {
 		return "", errors.New("missing root")
 	}
+	if fileOnly && rel != "" && rel != "." {
+		return "", errors.New("single file share")
+	}
 	p, e := filepath.EvalSymlinks(filepath.Join(base, filepath.FromSlash(rel)))
 	if e != nil {
 		return "", e
+	}
+	if fileOnly {
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() || !strings.EqualFold(filepath.Clean(base), filepath.Clean(p)) {
+			return "", errors.New("single file changed or redirected")
+		}
 	}
 	rp, e := filepath.Rel(base, p)
 	if e != nil || rp == ".." || strings.HasPrefix(rp, ".."+string(filepath.Separator)) {
@@ -555,6 +678,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type Item struct {
+		Created  time.Time `json:"created"`
 		Name     string    `json:"name"`
 		Kind     string    `json:"kind"`
 		Size     int64     `json:"size"`
@@ -575,7 +699,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 			k = "folder"
 		}
 		if k != "" {
-			items = append(items, Item{f.Name(), k, st.Size(), st.ModTime()})
+			items = append(items, Item{fileCreated(st), f.Name(), k, st.Size(), st.ModTime()})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -747,14 +871,22 @@ func main() {
 		startupError(e.Error())
 		return
 	}
-	if !fresh {
-		if e = json.Unmarshal(b, &s.cfg); e != nil {
-			startupError("설정 파일 오류: " + e.Error())
-			return
-		}
+	s.cfg, e = decodeConfig(b, fresh)
+	if e != nil {
+		startupError("설정 파일 오류: " + e.Error())
+		return
 	}
-	if !fresh && s.cfg.FavoriteSchema < 1 {
-		backup, err := os.OpenFile(filepath.Join(*data, "config.pre-v1.11.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+
+	accepted, err := s.ensureTerms(showTermsDialog)
+	if err != nil {
+		startupError("이용 조건 동의 저장 실패: " + err.Error())
+		return
+	}
+	if !accepted {
+		return
+	}
+	if !fresh && s.cfg.FavoriteSchema < 2 {
+		backup, err := os.OpenFile(filepath.Join(*data, "config.pre-v1.19.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err == nil {
 			_, err = backup.Write(b)
 			closeErr := backup.Close()
@@ -769,15 +901,29 @@ func main() {
 			return
 		}
 	}
+	if s.migrateDeviceRequests() {
+		if e = s.save(); e != nil {
+			startupError("기기 요청 이전 저장 실패: " + e.Error())
+			return
+		}
+	}
 	if s.migrateFavoritesLocked() {
 		if e = s.save(); e != nil {
 			startupError("즐겨찾기 이전 저장 실패: " + e.Error())
 			return
 		}
 	}
-	fmt.Print("\n  MEDIASHELF 1.11 · 개인 미디어 서버\n\n")
+	s.mu.Lock()
+	e = s.pruneNoteTrashLocked(time.Now())
+	s.mu.Unlock()
+	if e != nil {
+		startupError("메모 휴지통 정리 실패: " + e.Error())
+		return
+	}
+	go s.runNoteTrashMaintenance()
+	fmt.Print("\n  MEDIASHELF 1.21 · 개인 미디어 서버\n\n")
 	initialPassword := ""
-	if fresh || *reset {
+	if fresh || *reset || s.cfg.PasswordHash == "" {
 		password := token()[:20]
 		initialPassword = password
 		s.cfg.PasswordHash, e = passwordHash(password)
@@ -815,13 +961,13 @@ func main() {
 	s.port = *port
 	public, e := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", *port))
 	if e != nil {
-		startupError("감상 포트를 열 수 없습니다: " + e.Error())
+		startupError(listenFailure("감상", *port, e))
 		return
 	}
 	local, e := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *adminPort))
 	if e != nil {
 		public.Close()
-		startupError("관리 포트를 열 수 없습니다: " + e.Error())
+		startupError(listenFailure("관리", *adminPort, e))
 		return
 	}
 	adminURL := fmt.Sprintf("http://127.0.0.1:%d", *adminPort)
@@ -836,7 +982,7 @@ func main() {
 	}
 	fmt.Printf("WebDAV: http://서버IP:%d/dav/ (승인된 브라우저에서 기기별 WebDAV 연결 정보 발급)\n", *port)
 	fmt.Printf("%d는 서버 PC 전용 관리 포트입니다.\n", *adminPort)
-	publicServer := &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	publicServer := &http.Server{ConnState: s.trackConnection, Handler: s.handler(false), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	adminServer := &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

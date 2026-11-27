@@ -107,14 +107,14 @@ func (s *Server) recent(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		p, e := s.resolve(childRequest(r, v.Root, v.Path))
-		if e != nil || !s.accessAllowed(r, p, true) {
+		if e != nil || !s.accessAllowed(childRequest(r, v.Root, v.Path), p, true) {
 			continue
 		}
 		st, e := os.Stat(p)
 		if e != nil || !st.Mode().IsRegular() {
 			continue
 		}
-		out = append(out, entry{MediaItem{st.Name(), kind(p), v.Path, v.Root, st.Size(), st.ModTime()}, v.Seen})
+		out = append(out, entry{MediaItem{fileCreated(st), st.Name(), kind(p), v.Path, v.Root, st.Size(), st.ModTime()}, v.Seen})
 	}
 	jsonOut(w, out)
 }
@@ -233,6 +233,13 @@ func (s *Server) favoritePreview(w http.ResponseWriter, r *http.Request) {
 	names := map[string][]importCandidate{}
 	if len(needed) > 0 {
 		for _, root := range roots {
+			if root.FileOnly {
+				name := strings.ToLower(filepath.Base(root.Path))
+				if needed[name] {
+					names[name] = append(names[name], importCandidate{Favorite{Root: root.ID, Path: "."}, filepath.Base(root.Path), root.Name})
+				}
+				continue
+			}
 			var entries []indexEntry
 			if s.index != nil && !root.IndexDisabled {
 				x := s.index.get(root.ID)
@@ -325,16 +332,21 @@ func (s *Server) favoriteBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var v struct {
-		Group string     `json:"group"`
-		Items []Favorite `json:"items"`
+		Group  string     `json:"group,omitempty"`
+		Groups []string   `json:"groups,omitempty"`
+		Items  []Favorite `json:"items"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&v) != nil || len(v.Items) > 1000 {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&v) != nil || len(v.Items) > 1000 || len(v.Groups) > 500 {
 		fail(w, 400, "최대 1,000개까지 등록하세요.")
 		return
 	}
 	for i, item := range v.Items {
 		v.Items[i].Path = filepath.ToSlash(filepath.Clean(filepath.FromSlash(item.Path)))
-		p, e := s.resolve(childRequest(r, item.Root, item.Path))
+		if !s.referenceAllowed(r, item.Root, v.Items[i].Path, false) {
+			fail(w, 403, "파일 접근 권한이 없거나 공유가 해제되었습니다: "+item.Path)
+			return
+		}
+		p, e := s.resolve(childRequest(r, item.Root, v.Items[i].Path))
 		if e != nil {
 			fail(w, 400, "공유 폴더에 없는 파일: "+item.Path)
 			return
@@ -349,14 +361,31 @@ func (s *Server) favoriteBulk(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	s.migrateFavoritesLocked()
-	group := v.Group
-	if group == "" {
-		group = s.defaultGroupLocked()
+	groups := append([]string{}, v.Groups...)
+	if v.Group != "" {
+		groups = append(groups, v.Group)
 	}
-	if s.groupLocked(group) == nil {
+	if len(groups) == 0 && len(v.Items) > 0 {
+		groups = append(groups, s.defaultGroupLocked())
+	}
+	if len(groups) == 0 {
 		fail(w, 400, "즐겨찾기 그룹을 선택하세요.")
 		return
 	}
+	groupSeen := map[string]bool{}
+	orderedGroups := make([]string, 0, len(groups))
+	for _, group := range groups {
+		if s.groupLocked(group) == nil {
+			fail(w, 400, "즐겨찾기 그룹이 없습니다.")
+			return
+		}
+		if groupSeen[group] {
+			continue
+		}
+		groupSeen[group] = true
+		orderedGroups = append(orderedGroups, group)
+	}
+	oldDates := s.cfg.FavoriteDates
 	old, oldLog := s.cfg.Favorites, s.cfg.FavoriteHistory
 	next := append([]Favorite{}, old...)
 	seen := map[string]bool{}
@@ -364,17 +393,21 @@ func (s *Server) favoriteBulk(w http.ResponseWriter, r *http.Request) {
 		seen[favoriteKey(f)] = true
 	}
 	added := 0
-	for _, f := range v.Items {
-		f.Group = group
-		if !seen[favoriteKey(f)] {
-			seen[favoriteKey(f)] = true
-			next = append(next, f)
-			s.logFavoriteLocked("add", f)
-			added++
+	for _, item := range v.Items {
+		for _, group := range orderedGroups {
+			f := item
+			f.Group = group
+			if !seen[favoriteKey(f)] {
+				seen[favoriteKey(f)] = true
+				next = append(next, f)
+				s.logFavoriteLocked("add", f)
+				added++
+			}
 		}
 	}
 	s.cfg.Favorites = next
 	if err := s.save(); err != nil {
+		s.cfg.FavoriteDates = oldDates
 		s.cfg.Favorites, s.cfg.FavoriteHistory = old, oldLog
 		fail(w, 500, "즐겨찾기 저장 실패")
 		return
@@ -407,7 +440,7 @@ func (s *Server) favoriteExport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		p, err := s.resolve(childRequest(r, f.Root, f.Path))
-		if err != nil || !s.accessAllowed(r, p, true) {
+		if err != nil || !s.accessAllowed(childRequest(r, f.Root, f.Path), p, true) {
 			continue
 		}
 		name := ""

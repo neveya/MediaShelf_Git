@@ -36,6 +36,8 @@ func fixtureDevice(s *Server) {
 }
 func request(s *Server, admin bool, method, path, body string) *httptest.ResponseRecorder {
 	fixtureDevice(s)
+	// Legacy fixture has favorite-item editing only where that test requests it.
+	s.deviceLocked("fixture").Permissions = map[string]bool{"favorites": strings.HasPrefix(path, "/api/favorites") || strings.HasPrefix(path, "/api/favorite-history")}
 	r := httptest.NewRequest(method, "http://127.0.0.1:8788"+path, strings.NewReader(body))
 	r.Header.Set("X-Media-Request", "1")
 	name, val := "media_session", "user"

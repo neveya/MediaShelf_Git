@@ -43,7 +43,7 @@ func TestFavoriteGroupsMigrationRestoreAndIsolation(t *testing.T) {
 	if w = request(s, true, "PUT", "/api/favorite-groups", `{"id":"`+g.ID+`","name":"새 이름","color":"#112233"}`); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
-	if w = request(s, true, "DELETE", "/api/favorite-groups", `{"id":"`+g.ID+`"}`); w.Code != 200 || len(s.cfg.Favorites) != 1 {
+	if w = request(s, true, "DELETE", "/api/favorites", body); w.Code != 200 || len(s.cfg.Favorites) != 2 {
 		t.Fatal("group deletion", w.Body.String())
 	}
 	var event FavoriteEvent
@@ -59,13 +59,14 @@ func TestFavoriteGroupsMigrationRestoreAndIsolation(t *testing.T) {
 	denied := loginBrowser(t, s)
 	id := browserStatus(t, s, denied).ID
 	assignDevice(t, s, id, "approved", map[string]string{})
+	s.deviceLocked(id).Permissions = map[string]bool{"favorites": true}
 	if w = denied.call(s, "GET", "/api/favorite-history", ""); w.Code != 200 || strings.Contains(w.Body.String(), "match.cbz") {
 		t.Fatal("history leaked", w.Body.String())
 	}
 	if w = denied.call(s, "POST", "/api/favorite-history", `{"id":"`+event.ID+`"}`); w.Code != 404 {
 		t.Fatal("restore bypass")
 	}
-	if w = request(s, true, "POST", "/api/favorite-history", `{"id":"`+event.ID+`"}`); w.Code != 200 || len(s.cfg.Favorites) != 2 || s.groupLocked(g.ID) == nil {
+	if w = request(s, true, "POST", "/api/favorite-history", `{"id":"`+event.ID+`"}`); w.Code != 200 || len(s.cfg.Favorites) != 3 || s.groupLocked(g.ID) == nil {
 		t.Fatal("restore group", w.Body.String())
 	}
 	if s.groupLocked(g.ID).Color != "#112233" {
@@ -74,7 +75,7 @@ func TestFavoriteGroupsMigrationRestoreAndIsolation(t *testing.T) {
 	b, _ := os.ReadFile(s.configPath)
 	var cfg Config
 	json.Unmarshal(b, &cfg)
-	if len(cfg.FavoriteGroups) != 2 || len(cfg.Favorites) != 2 {
+	if len(cfg.FavoriteGroups) != 2 || len(cfg.Favorites) != 3 {
 		t.Fatal("persisted")
 	}
 	s.cfg.FavoriteHistory = append(s.cfg.FavoriteHistory, FavoriteEvent{ID: "expired", At: time.Now().Add(-31 * 24 * time.Hour), Action: "delete", Favorite: Favorite{Group: g.ID, Root: "test", Path: "private.txt"}})
