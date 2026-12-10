@@ -330,7 +330,7 @@ func (s *Server) handler(admin bool) http.Handler {
 				fail(w, 403, "관리자 전용")
 				return
 			}
-			jsonOut(w, map[string]any{"port": s.port, "addresses": networkAddresses(s.port), "protocol": "HTTP / WebDAV (read-only)", "version": "1.42.8"})
+			jsonOut(w, map[string]any{"port": s.port, "addresses": networkAddresses(s.port), "protocol": "HTTP / WebDAV (read-only)", "version": "1.42.9"})
 		case "/api/logout":
 			if r.Method != "POST" {
 				fail(w, 405, "POST required")
@@ -921,7 +921,7 @@ func main() {
 		return
 	}
 	go s.runNoteTrashMaintenance()
-	fmt.Print("\n  MEDIASHELF 1.42.8 · 개인 미디어 서버\n\n")
+	fmt.Print("\n  MEDIASHELF 1.42.9 · 개인 미디어 서버\n\n")
 	initialPassword := ""
 	if fresh || *reset || s.cfg.PasswordHash == "" {
 		password := token()[:20]
